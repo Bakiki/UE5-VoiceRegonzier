@@ -25,8 +25,7 @@ public class WhisperRecognizer : ModuleRules
             Path.Combine(ModuleDirectory, "ThirdParty")
         });
 
-        // Für ggml/whisper C-Dateien (C-Standard)
-        bEnableUndefinedIdentifierWarnings = false;
-        bUseUnity = false; // optional: hilft beim Debuggen der ThirdParty-C-Units
+        // ggml/whisper sind C/CPP-Einheiten; Unity off hilft beim Debuggen
+        bUseUnity = false;
     }
 }

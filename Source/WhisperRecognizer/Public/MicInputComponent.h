@@ -10,11 +10,11 @@ namespace Audio {
 }
 
 /**
- * MicInput:
- *  - FAudioCapture Callback -> float PCM (Gerätesamplerate)
- *  - optional Monitoring (USoundWaveProcedural + UAudioComponent)
- *  - Downmix + Resample 16 kHz Mono
- *  - Chunks an UWhisperRecognitionSubsystem
+ * MicInputComponent:
+ *  - FAudioCapture (Callback)
+ *  - optional Monitoring (USoundWaveProcedural)
+ *  - Downmix+Resample auf 16kHz/Mono
+ *  - Chunks an WhisperRecognitionSubsystem
  */
 UCLASS(ClassGroup=(Audio), meta=(BlueprintSpawnableComponent))
 class WHISPERRECOGNIZER_API UMicInputComponent : public UActorComponent
@@ -27,20 +27,18 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mic")
     bool bAutoStart = true;
 
-    // Chunkgröße in ms (z. B. 100 ms)
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mic")
-    int32 ChunkMs = 100;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mic", meta=(ClampMin="10", ClampMax="500"))
+    int32 ChunkMs = 100; // Chunk-Länge zu Whisper
 
-    // Monitoring (Selbsthören) schaltbar
     UFUNCTION(BlueprintCallable, Category="Mic")
     void SetMonitoringEnabled(bool bEnable);
 
     UFUNCTION(BlueprintCallable, Category="Mic")
     bool GetMonitoringEnabled() const { return bMonitoring; }
 
-    // optional: bestimmtes Eingabegerät wählen
+    // explizite Gerätewahl (-1 = Default)
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Mic")
-    int32 DeviceIndex = INDEX_NONE; // -1 = Default
+    int32 DeviceIndex = INDEX_NONE;
 
     UFUNCTION(BlueprintCallable, Category="Mic")
     void StartCapture();
@@ -56,21 +54,22 @@ protected:
 private:
     // Capture
     TUniquePtr<Audio::FAudioCapture> AudioCapture;
-    Audio::FCaptureDeviceInfo* DeviceInfoPtr = nullptr;
+    Audio::FCaptureDeviceInfo DeviceInfo;
+    bool bHasDeviceInfo = false;
 
-    // Rohdaten (Gerätesamplerate, interleaved)
+    // Rohpuffer (Gerätesamplerate, interleaved)
     TArray<float> CaptureAudioData;
     FCriticalSection CaptureMutex;
 
-    // 16kHz Reste für saubere Chunks
+    // 16kHz Reste zwischen Ticks
     TArray<float> Pending16k;
 
     // Monitoring
     bool bMonitoring = false;
     UPROPERTY(Transient) class USoundWaveProcedural* MonitorWave = nullptr;
-    UPROPERTY(Transient) class UAudioComponent* MonitorAC = nullptr;
+    UPROPERTY(Transient) class UAudioComponent*      MonitorAC   = nullptr;
 
-    // Geräteeigenschaften
+    // Geräteeigenschaften zur Laufzeit
     int32 DeviceSampleRate = 48000;
     int32 DeviceNumChannels = 1;
 
