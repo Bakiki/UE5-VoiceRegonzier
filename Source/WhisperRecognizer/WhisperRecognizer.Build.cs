@@ -5,28 +5,24 @@ public class WhisperRecognizer : ModuleRules
 {
     public WhisperRecognizer(ReadOnlyTargetRules Target) : base(Target)
     {
-        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
+#if UE_5_3_OR_LATER
+        MinCpuArchX64 = MinimumCpuArchitectureX64.AVX;
+#endif
+        PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "..", "ThirdParty", "whisper.cpp"));
 
         PublicDependencyModuleNames.AddRange(new string[] {
             "Core", "CoreUObject", "Engine",
-            "AudioMixer", "AudioCaptureCore"
+            "AudioMixer", "AudioCaptureCore",
+            "AudioCapture"
         });
 
         PrivateDependencyModuleNames.AddRange(new string[] {
             "Projects"
         });
 
-        PublicIncludePaths.AddRange(new string[] {
-            Path.Combine(ModuleDirectory, "Public")
-        });
 
-        PrivateIncludePaths.AddRange(new string[] {
-            Path.Combine(ModuleDirectory, "Private"),
-            Path.Combine(ModuleDirectory, "ThirdParty")
-        });
-
-        // Für ggml/whisper C-Dateien (C-Standard)
-        bEnableUndefinedIdentifierWarnings = false;
-        bUseUnity = false; // optional: hilft beim Debuggen der ThirdParty-C-Units
+        // ggml/whisper sind C/CPP-Einheiten; Unity off hilft beim Debuggen
+        bUseUnity = false;
     }
 }

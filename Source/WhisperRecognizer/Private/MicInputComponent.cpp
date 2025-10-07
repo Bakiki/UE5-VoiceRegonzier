@@ -3,8 +3,8 @@
 #include "WhisperRecognitionSubsystem.h"
 #include "Engine/World.h"
 #include "Sound/SoundWaveProcedural.h"
+#include "AudioCaptureDeviceInterface.h"
 #include "Components/AudioComponent.h"
-#include "Kismet/GameplayStatics.h"
 
 UMicInputComponent::UMicInputComponent()
 {
@@ -15,10 +15,7 @@ void UMicInputComponent::BeginPlay()
 {
     Super::BeginPlay();
     EnsureCaptureCreated();
-    if (bAutoStart)
-    {
-        StartCapture();
-    }
+    if (bAutoStart) StartCapture();
 }
 
 void UMicInputComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -26,16 +23,13 @@ void UMicInputComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
     StopCapture();
     TeardownMonitoring();
 
-    if (DeviceInfoPtr) { delete DeviceInfoPtr; DeviceInfoPtr = nullptr; }
-    AudioCapture.Reset();
-
-    // Buffer leeren
     {
         FScopeLock L(&CaptureMutex);
         CaptureAudioData.Reset();
     }
     Pending16k.Reset();
 
+    AudioCapture.Reset();
     Super::EndPlay(EndPlayReason);
 }
 
@@ -43,7 +37,7 @@ void UMicInputComponent::SetMonitoringEnabled(bool bEnable)
 {
     bMonitoring = bEnable;
     if (bMonitoring) SetupMonitoring();
-    else            TeardownMonitoring();
+    else             TeardownMonitoring();
 }
 
 void UMicInputComponent::EnsureCaptureCreated()
@@ -51,26 +45,31 @@ void UMicInputComponent::EnsureCaptureCreated()
     if (!AudioCapture.IsValid())
     {
         AudioCapture = MakeUnique<Audio::FAudioCapture>();
+		
     }
+    
 
-    if (DeviceInfoPtr == nullptr)
+    if (!bHasDeviceInfo)
     {
-        DeviceInfoPtr = new Audio::FCaptureDeviceInfo();
-        // nur info/log
-        TArray<Audio::FCaptureDeviceInfo> Devices;
-        Audio::FAudioCapture::GetCaptureDevicesAvailable(Devices);
-        UE_LOG(LogTemp, Log, TEXT("Input devices:"));
-        for (int32 i = 0; i < Devices.Num(); ++i)
+        Audio::FCaptureDeviceInfo DeviceInfo;
+        if (AudioCapture->GetCaptureDeviceInfo(DeviceInfo))
         {
-            UE_LOG(LogTemp, Log, TEXT("  [%d] %s (%d Hz, %d ch)"),
-                i, *Devices[i].DeviceName, Devices[i].SampleRate, Devices[i].NumInputChannels);
+            DeviceSampleRate  = DeviceInfo.PreferredSampleRate > 0 ? DeviceInfo.PreferredSampleRate : 48000;
+            DeviceNumChannels = FMath::Max(1, DeviceInfo.InputChannels);
+            bHasDeviceInfo = true;
+            UE_LOG(LogTemp, Log, TEXT("Default Mic: %s (%d Hz, %d ch)"),
+                   *DeviceInfo.DeviceName, DeviceSampleRate, DeviceNumChannels);
         }
 
-        if (AudioCapture->GetDefaultCaptureDeviceInfo(*DeviceInfoPtr))
+        // zur Orientierung alle Devices loggen
+        /*
+        TArray<Audio::FCaptureDeviceInfo> Devs;
+        Audio::FAudioCapture::GetCaptureDevicesAvailable(Devs);
+        for (int32 i=0;i<Devs.Num();++i)
         {
-            DeviceSampleRate  = DeviceInfoPtr->SampleRate > 0 ? DeviceInfoPtr->SampleRate : 48000;
-            DeviceNumChannels = FMath::Max(1, DeviceInfoPtr->NumInputChannels);
+            UE_LOG(LogTemp, Log, TEXT(" [%d] %s (%d Hz, %d ch)"), i, *Devs[i].DeviceName, Devs[i].SampleRate, Devs[i].NumInputChannels);
         }
+        */
     }
 }
 
@@ -79,11 +78,11 @@ void UMicInputComponent::SetupMonitoring()
     if (MonitorAC || MonitorWave) return;
 
     MonitorWave = NewObject<USoundWaveProcedural>(this);
-    MonitorWave->SampleRate  = DeviceSampleRate;
+    //MonitorWave->SampleRate  = DeviceSampleRate;
     MonitorWave->NumChannels = DeviceNumChannels;
     MonitorWave->bLooping    = false;
     MonitorWave->SoundGroup  = SOUNDGROUP_Voice;
-    MonitorWave->bCanProcessAsyncAudio = true;
+    //MonitorWave->bCanProcessAsyncAudio = true;
 
     MonitorAC = NewObject<UAudioComponent>(GetOwner());
     MonitorAC->RegisterComponent();
@@ -121,8 +120,8 @@ void UMicInputComponent::StartCapture()
         return;
     }
 
-    Audio::FAudioCaptureDeviceParams DeviceParams;
-    DeviceParams.DeviceIndex = DeviceIndex; // -1 = Default, sonst explizit
+    Audio::FAudioCaptureDeviceParams Params;
+    Params.DeviceIndex = DeviceIndex; // -1 = Default
 
     Audio::FOnAudioCaptureFunction OnCapture =
         [this](const void* InAudio, int32 NumFrames, int32 InNumChannels, int32 InSampleRate, double /*StreamTime*/, bool /*bOverflow*/)
@@ -130,32 +129,28 @@ void UMicInputComponent::StartCapture()
             const float* In = static_cast<const float*>(InAudio);
             const int32 NumSamples = NumFrames * InNumChannels;
 
-            // Rohdaten in Buffer (Thread-sicher)
             {
                 FScopeLock L(&CaptureMutex);
                 CaptureAudioData.Append(In, NumSamples);
             }
 
-            // Monitoring: float -> int16 und in ProceduralWave pushen
             if (bMonitoring && MonitorWave)
             {
-                TArray<int16> PCM16;
-                PCM16.SetNumUninitialized(NumSamples);
-                for (int32 i = 0; i < NumSamples; ++i)
+                TArray<int16> PCM16; PCM16.SetNumUninitialized(NumSamples);
+                for (int32 i=0;i<NumSamples;++i)
                 {
                     const float s = FMath::Clamp(In[i], -1.f, 1.f);
                     PCM16[i] = (int16)FMath::RoundToInt(s * 32767.f);
                 }
-                MonitorWave->QueuePCMData(reinterpret_cast<const uint8*>(PCM16.GetData()), PCM16.Num() * sizeof(int16));
+                MonitorWave->QueueAudio(reinterpret_cast<const uint8*>(PCM16.GetData()), PCM16.Num()*sizeof(int16));
             }
 
-            // Gerätedaten aktuell halten
             DeviceSampleRate  = InSampleRate;
             DeviceNumChannels = InNumChannels;
         };
 
-    const uint32 NumFramesDesired = 1024; // 512–2048
-    if (AudioCapture->OpenAudioCaptureStream(DeviceParams, OnCapture, NumFramesDesired))
+    const uint32 NumFramesDesired = 1024;
+    if (AudioCapture->OpenAudioCaptureStream(Params, OnCapture, NumFramesDesired))
     {
         if (AudioCapture->StartStream())
         {
@@ -191,12 +186,11 @@ void UMicInputComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
     if (!AudioCapture.IsValid() || !AudioCapture->IsCapturing())
         return;
 
-    // lokale Rohdatenkopie holen
+    // lokale Rohdatenkopie
     TArray<float> LocalRaw;
     {
         FScopeLock L(&CaptureMutex);
-        if (CaptureAudioData.Num() == 0)
-            return;
+        if (CaptureAudioData.Num()==0) return;
         LocalRaw = MoveTemp(CaptureAudioData);
         CaptureAudioData.Reset();
     }
@@ -205,22 +199,20 @@ void UMicInputComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
     TArray<float> Mono16k;
     DownmixAndResampleTo16k(LocalRaw, DeviceNumChannels, DeviceSampleRate, Mono16k);
 
-    // Reste vom letzten Tick anhängen
+    // Reste anhängen
     if (Pending16k.Num() > 0)
     {
         Pending16k.Append(Mono16k);
         Mono16k = MoveTemp(Pending16k);
         Pending16k.Reset();
     }
+    if (Mono16k.Num()==0) return;
 
-    if (Mono16k.Num() == 0) return;
-
-    // Ziel-Subsystem holen
+    // Subsystem holen
     UWorld* World = GetWorld();
     if (!World) return;
     UGameInstance* GI = World->GetGameInstance();
     if (!GI) return;
-
     UWhisperRecognitionSubsystem* Whisper = GI->GetSubsystem<UWhisperRecognitionSubsystem>();
     if (!Whisper) return;
 
@@ -230,46 +222,38 @@ void UMicInputComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
     int32 Offset = 0;
     while (Mono16k.Num() - Offset >= SamplesPerChunk)
     {
-        Whisper->OnAudioCapture(Mono16k.GetData() + Offset, SamplesPerChunk, 1, TargetRate);
+        Whisper->OnAudioCapture(Mono16k.GetData()+Offset, SamplesPerChunk, 1, TargetRate);
         Offset += SamplesPerChunk;
     }
-
-    // Rest behalten (16kHz!)
     const int32 Rem = Mono16k.Num() - Offset;
     if (Rem > 0)
     {
-        Pending16k.Append(Mono16k.GetData() + Offset, Rem);
+        Pending16k.Append(Mono16k.GetData()+Offset, Rem);
     }
 }
 
 void UMicInputComponent::DownmixAndResampleTo16k(const TArray<float>& InInterleaved, int32 InChannels, int32 InSampleRate, TArray<float>& OutMono16k)
 {
     OutMono16k.Reset();
+    if (InInterleaved.Num()==0 || InSampleRate<=0) return;
 
-    if (InInterleaved.Num() == 0 || InSampleRate <= 0)
-        return;
+    const int32 Frames = InInterleaved.Num() / FMath::Max(1, InChannels);
+    TArray<float> Mono; Mono.SetNumUninitialized(Frames);
 
-    // 1) Downmix nach Mono
-    const int32 NumFramesIn = InInterleaved.Num() / FMath::Max(1, InChannels);
-    TArray<float> Mono;
-    Mono.SetNumUninitialized(NumFramesIn);
-
-    if (InChannels == 1)
+    if (InChannels==1)
     {
-        FMemory::Memcpy(Mono.GetData(), InInterleaved.GetData(), sizeof(float) * NumFramesIn);
+        FMemory::Memcpy(Mono.GetData(), InInterleaved.GetData(), sizeof(float)*Frames);
     }
     else
     {
-        for (int32 i = 0; i < NumFramesIn; ++i)
+        for (int32 i=0;i<Frames;++i)
         {
-            float acc = 0.f;
-            for (int32 c = 0; c < InChannels; ++c)
-                acc += InInterleaved[i * InChannels + c];
+            float acc=0.f;
+            for (int32 c=0;c<InChannels;++c) acc += InInterleaved[i*InChannels+c];
             Mono[i] = acc / float(InChannels);
         }
     }
 
-    // 2) Linear-Resample auf 16000 Hz
     const int32 TargetSR = 16000;
     if (InSampleRate == TargetSR)
     {
@@ -277,16 +261,15 @@ void UMicInputComponent::DownmixAndResampleTo16k(const TArray<float>& InInterlea
         return;
     }
 
-    const double Ratio = double(TargetSR) / double(InSampleRate);
-    const int32 NumOut = FMath::Max(1, int32(FMath::FloorToDouble(Mono.Num() * Ratio)));
-    OutMono16k.Reserve(NumOut);
-
-    for (int32 n = 0; n < NumOut; ++n)
+    const double Ratio = double(TargetSR)/double(InSampleRate);
+    const int32 OutN = FMath::Max(1, int32(FMath::FloorToDouble(Mono.Num()*Ratio)));
+    OutMono16k.Reserve(OutN);
+    for (int32 n=0;n<OutN;++n)
     {
-        const double src = double(n) / Ratio;
-        const int32 i0 = FMath::Clamp(int32(FMath::FloorToDouble(src)), 0, Mono.Num() - 1);
-        const int32 i1 = FMath::Min(i0 + 1, Mono.Num() - 1);
-        const float  t = float(src - double(i0));
+        const double src = double(n)/Ratio;
+        const int32 i0 = FMath::Clamp(int32(FMath::FloorToDouble(src)),0,Mono.Num()-1);
+        const int32 i1 = FMath::Min(i0+1, Mono.Num()-1);
+        const float t = float(src - double(i0));
         OutMono16k.Add(FMath::Lerp(Mono[i0], Mono[i1], t));
     }
 }
