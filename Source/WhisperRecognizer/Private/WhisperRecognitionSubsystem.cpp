@@ -193,3 +193,90 @@ void UWhisperRecognitionSubsystem::RunWhisperOnBuffer()
         });
     });
 }
+
+void UWhisperRecognitionSubsystem::KickInferenceIfPossible()
+{
+    if (!WhisperContext || !bIsRecognizing) return;
+
+    // wenn bereits transkribiert wird, verschiebe frische Daten in PendingForInference und raus hier
+    if (bIsTranscribing)
+    {
+        FScopeLock L(&BufferMutex);
+        if (AudioBuffer.Num() > 0)
+        {
+            PendingForInference.Append(AudioBuffer);
+            AudioBuffer.Reset();
+        }
+        return;
+    }
+
+    // lokales Fenster bauen: zuerst Pending, dann frische Buffer
+    TArray<float> Window;
+    {
+        FScopeLock L(&BufferMutex);
+
+        // min. 1.0 s? -> erst Pending auffüllen, dann frisches
+        if (PendingForInference.Num() < MinWindowSamples)
+        {
+            const int32 Need = MinWindowSamples - PendingForInference.Num();
+            const int32 Take = FMath::Min(Need, AudioBuffer.Num());
+            if (Take > 0)
+            {
+                PendingForInference.Append(AudioBuffer.GetData(), Take);
+                AudioBuffer.RemoveAt(0, Take, false);
+            }
+        }
+
+        if (PendingForInference.Num() >= MinWindowSamples)
+        {
+            // 1 s Fenster entnehmen
+            Window.Append(PendingForInference.GetData(), MinWindowSamples);
+
+            // Überlapp: die letzten HopSamples stehen lassen, Rest entfernen
+            const int32 Keep = HopSamples;
+            const int32 Remove = MinWindowSamples - Keep;
+            PendingForInference.RemoveAt(0, Remove, false);
+        }
+        else
+        {
+            // noch nicht genug Material
+            return;
+        }
+    }
+
+    // jetzt asynchron transkribieren
+    bIsTranscribing = true;
+    Async(EAsyncExecution::ThreadPool, [this, Data = MoveTemp(Window)]() mutable
+    {
+        // (deine Preprocess + Params wie schon laufen)
+        whisper_full_params P = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+        P.language = "de";
+        P.no_timestamps = true;
+        P.single_segment = true;
+        P.suppress_non_speech_tokens = true;
+        P.temperature = 0.0f;
+        P.beam_search.beam_size = 1;     // schnell
+        P.max_tokens = 64;               // begrenzen = schneller
+        P.n_threads = FMath::Max(1, FPlatformMisc::NumberOfCores() - 1);
+        // Optional für noch weniger Kontext-Last:
+        P.no_context = true;             // keine „historische“ Konditionierung
+
+        FString Result;
+        const int rc = whisper_full(WhisperContext, P, Data.GetData(), Data.Num());
+        if (rc == 0)
+        {
+            const int n = whisper_full_n_segments(WhisperContext);
+            for (int i = 0; i < n; ++i)
+                Result += UTF8_TO_TCHAR(whisper_full_get_segment_text(WhisperContext, i));
+        }
+
+        AsyncTask(ENamedThreads::GameThread, [this, R = MoveTemp(Result)]()
+        {
+            OnTranscriptionReceived.Broadcast(R);
+            bIsTranscribing = false;
+
+            // 🚀 WICHTIG: gleich wieder „kicken“, falls schon genug Material da ist.
+            KickInferenceIfPossible();
+        });
+    });
+}
